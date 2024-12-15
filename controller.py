@@ -38,8 +38,8 @@ def launch_script(script_path, *args):
 for server, port in server_to_port.items():
     launch_script("server.py", str(port), server)
 
-# time.sleep(1)
-# launch_script("client.py", str(client_port))
+time.sleep(1)
+launch_script("client.py", str(client_port))
 
 current_set = 1
 while True:
@@ -69,14 +69,14 @@ while True:
                     # pass
             i+=1
 
-        # contact_servers = re.sub(r'[\[\]\s]', '', contact_servers).split(',')
-        # with grpc.insecure_channel('localhost:' + str(client_port)) as channel:
-        #     stub = twopc_pb2_grpc.TwopcStub(channel)
-        #     try:
-        #         stub.SendContact(twopc_pb2.ContactRequest(c1=contact_servers[0], c2=contact_servers[1], c3=contact_servers[2]))
-        #     except grpc.RpcError as e:
-        #         print(f"RPC Error: {e.code()}, {e.details()}")
-        #         # pass
+        contact_servers = re.sub(r'[\[\]\s]', '', contact_servers).split(',')
+        with grpc.insecure_channel('localhost:' + str(client_port)) as channel:
+            stub = twopcbyz_pb2_grpc.TwopcbyzStub(channel)
+            try:
+                stub.SendContact(twopcbyz_pb2.ContactRequest(c1=contact_servers[0], c2=contact_servers[1], c3=contact_servers[2]))
+            except grpc.RpcError as e:
+                print(f"RPC Error: {e.code()}, {e.details()}")
+                # pass
 
         # for server, port in server_to_port.items():
         #     with grpc.insecure_channel('localhost:' + str(port)) as channel:
@@ -87,18 +87,18 @@ while True:
         #             print(f"RPC Error: {e.code()}, {e.details()}")
         #             # pass
 
-        # for transaction in transactions:
-        #     print(f'Sending {transaction}')
-        #     transaction = re.sub(r'[\(\)\s]', '', transaction).split(',')
-        #     sender, receiver, amount = transaction
-        #     with grpc.insecure_channel('localhost:' + str(client_port)) as channel:
-        #         stub = twopc_pb2_grpc.TwopcStub(channel)
-        #         try:
-        #             response = stub.SendTransaction(twopc_pb2.TransactionRequest(sender=int(sender), receiver=int(receiver), amount=int(amount)))
-        #             # print(f'Received from {sender}: {response.message}')
-        #         except grpc.RpcError as e:
-        #             print(f"RPC Error: {e.code()}, {e.details()}")
-        #             # pass
+        for transaction in transactions:
+            print(f'Sending {transaction}')
+            transaction = re.sub(r'[\(\)\s]', '', transaction).split(',')
+            sender, receiver, amount = transaction
+            with grpc.insecure_channel('localhost:' + str(client_port)) as channel:
+                stub = twopcbyz_pb2_grpc.TwopcbyzStub(channel)
+                try:
+                    response = stub.SendTransaction(twopcbyz_pb2.Transaction(sender=int(sender), receiver=int(receiver), amount=int(amount)))
+                    # print(f'Received from {sender}: {response.message}')
+                except grpc.RpcError as e:
+                    print(f"RPC Error: {e.code()}, {e.details()}")
+                    # pass
 
         current_set += 1
     elif user_input == '2':

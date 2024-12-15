@@ -1,5 +1,6 @@
 syntax = "proto3";
 
+import "google/protobuf/timestamp.proto";
 import "google/protobuf/empty.proto";
 
 package twopcbyz;
@@ -27,18 +28,22 @@ service Twopcbyz {
     // Contact servers for their last committed block
     rpc Sync (SyncRequest) returns (UpdateReply) {}
 
-    // Sends a transaction
-    rpc SendTransaction(TransactionRequest) returns (ClientReply) {}
+    // Sends a transaction from the controller to the client
+    rpc SendTransaction(Transaction) returns (google.protobuf.Empty) {}
+
+    // Client sends request to contact server
+    rpc SendClientRequest(ClientRequest) returns (ServerMessage) {}
 
     // Client tells server to undo transaction from WAL
     rpc Abort(AbortMessage) returns (google.protobuf.Empty) {}
 
+    // TODO: Change to PBFT RPCs
     // Paxos RPCs
-    rpc Prepare(PrepareMessage) returns (PromiseMessage) {}
+    // rpc Prepare(PrepareMessage) returns (PromiseMessage) {}
 
-    rpc Accept(AcceptMessage) returns (AcceptedMessage) {}
+    // rpc Accept(AcceptMessage) returns (AcceptedMessage) {}
 
-    rpc Decide(DecideMessage) returns (google.protobuf.Empty) {}
+    // rpc Decide(DecideMessage) returns (google.protobuf.Empty) {}
   }
 
   message ToggleRequest {
@@ -64,7 +69,7 @@ service Twopcbyz {
     int32 ballot_num = 1;
     string leader = 2;
     string status = 3;
-    TransactionRequest transaction = 4;
+    Transaction transaction = 4;
   }
 
   message UpdateReply {
@@ -73,7 +78,18 @@ service Twopcbyz {
     repeated SyncTransaction transactions = 3;
   }
 
-  message TransactionRequest {
+  message ClientRequest {
+    string client = 1;
+    google.protobuf.Timestamp timestamp = 2;
+    Transaction transaction = 3;
+    bytes signature = 4;
+  }
+
+  message ServerMessage {
+    string message = 1;
+  }
+
+  message Transaction {
     int32 sender = 1;
     int32 receiver = 2;
     int32 amount = 3;
@@ -82,45 +98,45 @@ service Twopcbyz {
   message ClientReply {
     string message = 1;
     int32 ballot_num = 2;
-    TransactionRequest accept_val = 3;
+    Transaction accept_val = 3;
   }
 
   message AbortMessage {
     int32 ballot_num = 1;
-    TransactionRequest accept_val = 2;
+    Transaction accept_val = 2;
   }
 
-  message PrepareMessage {
-    string sender = 1;
-    int32 ballot_num = 2;
-    int32 last_commit_ballot_num = 3;
-  }
+//   message PrepareMessage {
+//     string sender = 1;
+//     int32 ballot_num = 2;
+//     int32 last_commit_ballot_num = 3;
+//   }
 
-  message PromiseMessage {
-    string sender = 1;
-    int32 ballot_num = 2;
+//   message PromiseMessage {
+//     string sender = 1;
+//     int32 ballot_num = 2;
 
-    // AcceptNum is <term number, leader number>
-    int32 accept_num_term = 3;
-    string accept_num_server = 4;
+//     // AcceptNum is <term number, leader number>
+//     int32 accept_num_term = 3;
+//     string accept_num_server = 4;
 
-    // AcceptVal is list of accepted, but not decided transactions
-    TransactionRequest accept_val = 5;
-  }
+//     // AcceptVal is list of accepted, but not decided transactions
+//     Transaction accept_val = 5;
+//   }
 
-  message AcceptMessage {
-    string sender = 1;
-    int32 ballot_num = 2;
-    TransactionRequest accept_val = 3;
-  }
-  message AcceptedMessage {
-    string sender = 1;
-    int32 ballot_num = 2;
-    TransactionRequest accept_val = 3;
-  }
+//   message AcceptMessage {
+//     string sender = 1;
+//     int32 ballot_num = 2;
+//     Transaction accept_val = 3;
+//   }
+//   message AcceptedMessage {
+//     string sender = 1;
+//     int32 ballot_num = 2;
+//     Transaction accept_val = 3;
+//   }
 
-  message DecideMessage {
-    string sender = 1;
-    int32 ballot_num = 2;
-    TransactionRequest accept_val = 3;
-  }
+//   message DecideMessage {
+//     string sender = 1;
+//     int32 ballot_num = 2;
+//     Transaction accept_val = 3;
+//   }

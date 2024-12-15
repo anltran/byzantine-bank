@@ -79,12 +79,29 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
         self.byzantine = request.toggle
         print(f'Server Byzantine status: {self.byzantine}')
         return empty.Empty()
+    
+    # BUG: Running PrintBalance breaks code for some reason, have to restart for every test case
+    def PrintBalance(self, request, context):
+        data_item = collection.find_one({"_id": request.data_item})
+        if not data_item:
+            print("Invalid data item ID in PrintBalance()")
+            context.cancel()
+            return
+        print(data_item)
+        return empty.Empty()
 
-    # def SendClientRequest(self, request, context):
-    #     if not self.online:
-    #         # print(f"Ignoring RPC from {request.sender} because service is offline")
-    #         context.cancel()
-    #         return
+    def PrintDatastore(self, request, context):
+        print(datastore)
+        return empty.Empty()
+
+    def SendClientRequest(self, request, context):
+        if not self.online:
+            # print(f"Ignoring RPC from {request.sender} because service is offline")
+            context.cancel()
+            return
+        
+        print(request)
+        return twopcbyz_pb2.ServerMessage(message='OK')
 
     #     # Section I. Pre-prepare
 
