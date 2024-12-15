@@ -1,0 +1,126 @@
+syntax = "proto3";
+
+import "google/protobuf/empty.proto";
+
+package twopcbyz;
+
+service Twopcbyz {
+
+    // Toggles server online or offline
+    rpc ToggleServerOnline (ToggleRequest) returns (google.protobuf.Empty) {}
+
+    // Toggles server Byzantine or normal
+    rpc ToggleServerByzantine (ToggleRequest) returns (google.protobuf.Empty) {}
+
+    // Informs client of contact servers
+    rpc SendContact (ContactRequest) returns (google.protobuf.Empty) {}
+
+    // Client sends a data item ID to all servers in a cluster to print of the balance of
+    rpc PrintBalance (BalanceRequest) returns (google.protobuf.Empty) {}
+
+    // Client requests all servers to print their committed transactions
+    rpc PrintDatastore (google.protobuf.Empty) returns (google.protobuf.Empty) {}
+
+    // After controller toggles servers, prompt all servers to sync
+    rpc SyncCheck (google.protobuf.Empty) returns (google.protobuf.Empty) {}
+
+    // Contact servers for their last committed block
+    rpc Sync (SyncRequest) returns (UpdateReply) {}
+
+    // Sends a transaction
+    rpc SendTransaction(TransactionRequest) returns (ClientReply) {}
+
+    // Client tells server to undo transaction from WAL
+    rpc Abort(AbortMessage) returns (google.protobuf.Empty) {}
+
+    // Paxos RPCs
+    rpc Prepare(PrepareMessage) returns (PromiseMessage) {}
+
+    rpc Accept(AcceptMessage) returns (AcceptedMessage) {}
+
+    rpc Decide(DecideMessage) returns (google.protobuf.Empty) {}
+  }
+
+  message ToggleRequest {
+    bool toggle = 1;
+  }
+
+  message ContactRequest {
+    string c1 = 1;
+    string c2 = 2;
+    string c3 = 3;
+  }
+
+  message BalanceRequest {
+    int32 data_item = 1;
+  }
+
+  message SyncRequest {
+    string sender = 1;
+    int32 last_commit_ballot_num = 2;
+  } 
+
+  message SyncTransaction {
+    int32 ballot_num = 1;
+    string leader = 2;
+    string status = 3;
+    TransactionRequest transaction = 4;
+  }
+
+  message UpdateReply {
+    string sender = 1;
+    int32 last_commit_ballot_num = 2;
+    repeated SyncTransaction transactions = 3;
+  }
+
+  message TransactionRequest {
+    int32 sender = 1;
+    int32 receiver = 2;
+    int32 amount = 3;
+  }
+
+  message ClientReply {
+    string message = 1;
+    int32 ballot_num = 2;
+    TransactionRequest accept_val = 3;
+  }
+
+  message AbortMessage {
+    int32 ballot_num = 1;
+    TransactionRequest accept_val = 2;
+  }
+
+  message PrepareMessage {
+    string sender = 1;
+    int32 ballot_num = 2;
+    int32 last_commit_ballot_num = 3;
+  }
+
+  message PromiseMessage {
+    string sender = 1;
+    int32 ballot_num = 2;
+
+    // AcceptNum is <term number, leader number>
+    int32 accept_num_term = 3;
+    string accept_num_server = 4;
+
+    // AcceptVal is list of accepted, but not decided transactions
+    TransactionRequest accept_val = 5;
+  }
+
+  message AcceptMessage {
+    string sender = 1;
+    int32 ballot_num = 2;
+    TransactionRequest accept_val = 3;
+  }
+  message AcceptedMessage {
+    string sender = 1;
+    int32 ballot_num = 2;
+    TransactionRequest accept_val = 3;
+  }
+
+  message DecideMessage {
+    string sender = 1;
+    int32 ballot_num = 2;
+    TransactionRequest accept_val = 3;
+  }
