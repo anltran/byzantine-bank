@@ -35,7 +35,7 @@ service Twopcbyz {
     rpc SendClientRequest(ClientRequest) returns (ServerMessage) {}
 
     // Client tells server to undo transaction from WAL
-    rpc Abort(AbortMessage) returns (google.protobuf.Empty) {}
+    // rpc Abort(AbortMessage) returns (google.protobuf.Empty) {}
 
     // PBFT RPCs
     // Leader sends pre-prepare message to replicas and receives prepare messages back
@@ -98,38 +98,41 @@ service Twopcbyz {
     int32 amount = 3;
   }
 
-  message ClientReply {
-    string message = 1;
-    int32 ballot_num = 2;
-    Transaction accept_val = 3;
-  }
+//   message ClientReply {
+//     string message = 1;
+//     int32 ballot_num = 2;
+//     Transaction accept_val = 3;
+//   }
 
-  message AbortMessage {
-    int32 ballot_num = 1;
-    Transaction accept_val = 2;
-  }
+//   message AbortMessage {
+//     int32 ballot_num = 1;
+//     Transaction accept_val = 2;
+//   }
 
   message PreprepareMessage {
     int32 view_number = 1;
     int32 sequence_number = 2;
     bytes message_digest = 3;
-    bytes signature = 4;
-    ClientRequest m = 5;
-    string server = 6;
+    string status = 4;
+    bytes signature = 5;
+    ClientRequest m = 6;
+    string server = 7;
   }
   
   message PrepareMessage {
     int32 view_number = 1;
     int32 sequence_number = 2;
     bytes message_digest = 3;
-    string server = 4;
-    bytes signature = 5;
+    string status = 4;
+    string server = 5;
+    bytes signature = 6;
   }
 
   message CommitMessage {
     int32 view_number = 1;
     int32 sequence_number = 2;
     bytes message_digest = 3;
-    string server = 4;
-    bytes signature = 5;
+    string status = 4;
+    string server = 5;
+    bytes signature = 6;
   }

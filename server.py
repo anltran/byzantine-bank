@@ -172,6 +172,19 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
         
         context.cancel() # Immediately cancel the RPC so that the client doesn't wait on the response
 
+        transaction = request.transaction
+        sender_data = collection.find_one({"_id": transaction.sender})
+        receiver_data = collection.find_one({"_id": transaction.receiver})
+
+        if sender_data and receiver_data:
+            print("Running intra-shard PBFT")
+            return self.PBFT(request, 'I')
+        else:
+            print("Running cross-shard PBFT")
+            return self.PBFT(request, 'P')
+        
+    def PBFT(self, request, status):
+
         message = json.dumps( (request.client, request.timestamp, request.transaction), default=str)
         if verify(message, request.signature, public_keys[request.client]):
 
@@ -182,12 +195,14 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
                 print("Failed to acquire locks. Ignoring client request...")
                 return twopcbyz_pb2.ServerMessage(message="LOCK")
 
-            if transaction.amount > sender_data["balance"]:
+            if sender_data and transaction.amount > sender_data["balance"]:
                 print("Insufficient balance. Ignoring client request...")
                 return twopcbyz_pb2.ServerMessage(message="BALANCE")
             
-            lock_table[transaction.sender] = True
-            lock_table[transaction.receiver] = True
+            if sender_data:
+                lock_table[transaction.sender] = True
+            if receiver_data:
+                lock_table[transaction.receiver] = True
 
             sequence_number = self.sequence_number
             self.sequence_number += 1
@@ -195,12 +210,13 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
             h = sha256()
             h.update(message.encode())
             message_digest = h.digest()
-            signature = json.dumps( (self.view_number, sequence_number, message_digest), default=str)
+            signature = json.dumps( (self.view_number, sequence_number, message_digest, status), default=str)
             signature = sign(signature, private_key)
             temp = twopcbyz_pb2.PreprepareMessage(view_number=self.view_number,
                                                 sequence_number=sequence_number,
                                                 message_digest=message_digest,
                                                 signature=signature,
+                                                status=status,
                                                 m=request,
                                                 server=server_name,
                                             )
@@ -228,12 +244,13 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
                     continue
 
                 preprepare = preprepare_log[(response.view_number, response.sequence_number)]
-                signature = json.dumps( (response.view_number, response.sequence_number, response.message_digest, response.server), default=str)
+                signature = json.dumps( (response.view_number, response.sequence_number, response.message_digest, response.status, response.server), default=str)
                 if (verify(signature, response.signature, public_keys[response.server]) and
                     response.view_number == self.view_number and
                     preprepare.view_number == response.view_number and
                     preprepare.sequence_number == response.sequence_number and
-                    preprepare.message_digest == response.message_digest):
+                    preprepare.message_digest == response.message_digest and
+                    preprepare.status == response.status):
 
                     prepare_log[(response.view_number, response.sequence_number)].append(response)
                     quorum += 1
@@ -244,11 +261,12 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
             # Technically should send signatures as certificate, but verifying that is too much work
             if quorum >= 2:
                 status_log[sequence_number] = 'P'
-                signature = json.dumps( (preprepare.view_number, preprepare.sequence_number, preprepare.message_digest, server_name), default=str)
+                signature = json.dumps( (preprepare.view_number, preprepare.sequence_number, preprepare.message_digest, preprepare.status, server_name), default=str)
                 signature = sign(signature, private_key)
                 temp = twopcbyz_pb2.PrepareMessage(view_number=preprepare.view_number,
                                                 sequence_number=preprepare.sequence_number,
                                                 message_digest=preprepare.message_digest,
+                                                status=preprepare.status,
                                                 server=server_name,
                                                 signature=signature)
                 
@@ -272,12 +290,13 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
                         continue
 
                     preprepare = preprepare_log[(response.view_number, response.sequence_number)]
-                    signature = json.dumps( (response.view_number, response.sequence_number, response.message_digest, response.server), default=str)
+                    signature = json.dumps( (response.view_number, response.sequence_number, response.message_digest, response.status, response.server), default=str)
                     if (verify(signature, response.signature, public_keys[response.server]) and
                         response.view_number == self.view_number and
                         preprepare.view_number == response.view_number and
                         preprepare.sequence_number == response.sequence_number and
-                        preprepare.message_digest == response.message_digest):
+                        preprepare.message_digest == response.message_digest and
+                        preprepare.status == response.status):
 
                         commit_log[(response.view_number, response.sequence_number)].append(response)
                         quorum += 1
@@ -286,12 +305,13 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
 
                 if quorum >= 2:
                     status_log[sequence_number] = 'C'
-                    self.execute(response.view_number, response.sequence_number, preprepare.m)
-                    signature = json.dumps( (preprepare.view_number, preprepare.sequence_number, preprepare.message_digest, server_name), default=str)
+                    self.execute(response.view_number, response.sequence_number, preprepare.m, preprepare.status)
+                    signature = json.dumps( (preprepare.view_number, preprepare.sequence_number, preprepare.message_digest, preprepare.status, server_name), default=str)
                     signature = sign(signature, private_key)
                     temp = twopcbyz_pb2.CommitMessage(view_number=preprepare.view_number,
                                                 sequence_number=preprepare.sequence_number,
                                                 message_digest=preprepare.message_digest,
+                                                status=preprepare.status,
                                                 server=server_name,
                                                 signature=signature)
                     for server, port in cluster_to_port.items():
@@ -319,7 +339,7 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
             context.cancel()
             return
         
-        signature = json.dumps( (request.view_number, request.sequence_number, request.message_digest), default=str)
+        signature = json.dumps( (request.view_number, request.sequence_number, request.message_digest, request.status), default=str)
         
         m = request.m
         m_digest = json.dumps( (m.client, m.timestamp, m.transaction), default=str)
@@ -342,14 +362,25 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
                 context.cancel()
                 return
             preprepare_log[(request.view_number, request.sequence_number)] = request
-            lock_table[m.transaction.sender] = True
-            lock_table[m.transaction.receiver] = True
 
-            signature = json.dumps( (request.view_number, request.sequence_number, request.message_digest, server_name), default=str)
+            transaction = m.transaction
+            sender_data = collection.find_one({"_id": transaction.sender})
+            receiver_data = collection.find_one({"_id": transaction.receiver})
+            # This block shouldn't run because if the locks were taken, the leader would've failed first
+            if (sender_data and lock_table[transaction.sender]) or (receiver_data and lock_table[transaction.receiver]):
+                print("Failed to acquire locks. Ignoring client request...")
+                return twopcbyz_pb2.ServerMessage(message="LOCK")
+            if sender_data:
+                lock_table[transaction.sender] = True
+            if receiver_data:
+                lock_table[transaction.receiver] = True
+
+            signature = json.dumps( (request.view_number, request.sequence_number, request.message_digest, request.status, server_name), default=str)
             signature = sign(signature, private_key)
             return twopcbyz_pb2.PrepareMessage(view_number=request.view_number,
                                                 sequence_number=request.sequence_number,
                                                 message_digest=request.message_digest,
+                                                status=request.status,
                                                 server=server_name,
                                                 signature=signature
                                             )
@@ -370,21 +401,23 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
             return
 
         preprepare = preprepare_log[(request.view_number, request.sequence_number)]
-        signature = json.dumps( (request.view_number, request.sequence_number, request.message_digest, request.server), default=str)
+        signature = json.dumps( (request.view_number, request.sequence_number, request.message_digest, request.status, request.server), default=str)
         if (verify(signature, request.signature, public_keys[request.server]) and
             request.view_number == self.view_number and
             preprepare.view_number == request.view_number and
             preprepare.sequence_number == request.sequence_number and
-            preprepare.message_digest == request.message_digest):
+            preprepare.message_digest == request.message_digest and
+            preprepare.status == request.status):
 
             status_log[request.sequence_number] = 'P'
             prepare_log[(request.view_number, request.sequence_number)].append(request)
             
-            signature = json.dumps( (preprepare.view_number, preprepare.sequence_number, preprepare.message_digest, server_name), default=str)
+            signature = json.dumps( (preprepare.view_number, preprepare.sequence_number, preprepare.message_digest, preprepare.status, server_name), default=str)
             signature = sign(signature, private_key)
             return twopcbyz_pb2.CommitMessage(view_number=preprepare.view_number,
                                             sequence_number=preprepare.sequence_number,
                                             message_digest=preprepare.message_digest,
+                                            status=preprepare.status,
                                             server=server_name,
                                             signature=signature)
         
@@ -404,23 +437,24 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
             return
         
         preprepare = preprepare_log[(request.view_number, request.sequence_number)]
-        signature = json.dumps( (request.view_number, request.sequence_number, request.message_digest, request.server), default=str)
+        signature = json.dumps( (request.view_number, request.sequence_number, request.message_digest, request.status, request.server), default=str)
         if (verify(signature, request.signature, public_keys[request.server]) and
             request.view_number == self.view_number and
             preprepare.view_number == request.view_number and
             preprepare.sequence_number == request.sequence_number and
-            preprepare.message_digest == request.message_digest):
+            preprepare.message_digest == request.message_digest and
+            preprepare.status == request.status):
 
             status_log[request.sequence_number] = 'C'
             commit_log[(request.view_number, request.sequence_number)].append(request)
-            self.execute(request.view_number, request.sequence_number, preprepare.m)
+            self.execute(request.view_number, request.sequence_number, preprepare.m, preprepare.status)
             return empty.Empty()
         
         print("Invalid commit message")
         context.cancel()
         return
     
-    def execute(self, view_number, sequence_number, m):
+    def execute(self, view_number, sequence_number, m, status):
         # This function is called when a transaction is committed and needs to be executed
 
         # if sequence_number-1 in execute_log or sequence_number == 1:
@@ -429,11 +463,13 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
         sender_data = collection.find_one({"_id": transaction.sender})
         receiver_data = collection.find_one({"_id": transaction.receiver})
 
-        collection.update_one({"_id": transaction.sender}, {"$set": {"balance": sender_data["balance"] - transaction.amount}})
-        lock_table[transaction.sender] = False
+        if sender_data:
+            collection.update_one({"_id": transaction.sender}, {"$set": {"balance": sender_data["balance"] - transaction.amount}})
+            lock_table[transaction.sender] = False
 
-        collection.update_one({"_id": transaction.receiver}, {"$set": {"balance": receiver_data["balance"] + transaction.amount}})
-        lock_table[transaction.receiver] = False
+        if receiver_data:
+            collection.update_one({"_id": transaction.receiver}, {"$set": {"balance": receiver_data["balance"] + transaction.amount}})
+            lock_table[transaction.receiver] = False
 
         if server_name in c1:
             x = 0
@@ -441,7 +477,7 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
             x = 1
         else:
             x = 2
-        datastore.append(( (sequence_number, f'S{(x*4)+view_number}'), '', transaction ))
+        datastore.append(( (sequence_number, f'S{(x*4)+view_number}'), status, transaction ))
         self.last_commit_ballot_num = sequence_number
         status_log[sequence_number] = 'E'
 
