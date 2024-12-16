@@ -74,9 +74,10 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
                 signature = sign(message, private_key)
 
                 response = stub.SendClientRequest(twopcbyz_pb2.ClientRequest(client=client_name, timestamp=timestamp, transaction=request, signature=signature))
-                print(f'Received from server: {response.message}')
+                # print(f'Received from server: {response.message}')
             except grpc.RpcError as e:
-                print(f"RPC Error: {e.code()}, {e.details()}")
+                if e.code() != grpc.StatusCode.CANCELLED:
+                    print(f"RPC Error: {e.code()}, {e.details()}")
                 # pass
         # end_time = time.time()
         # total_processing_time += end_time - start_time

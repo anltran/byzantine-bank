@@ -44,17 +44,19 @@ datastore = []
 # { sequence_number : (data item, old value, new value) }
 wal = {}
 
+# PBFT Bookkeeping
+
 # { sequence_number : status_code }
-# status_log = {}
+status_log = {}
 
 # { (view_number, sequence_number) : PreprepareMessage }
-# preprepare_log = {}
+preprepare_log = {}
 
 # { (view_number, sequence_number) : list of PrepareMessages }
-# prepare_log = defaultdict(list)
+prepare_log = defaultdict(list)
 
 # { (view_number, sequence_number) : list of CommitMessages }
-# commit_log = defaultdict(list)
+commit_log = defaultdict(list)
 
 # { sequence_number : result }
 # execute_log = {}
@@ -69,6 +71,9 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
     # PBFT Variables
     view_number = 1 # Should not change due to guaranteed stable leader/no view-change
     sequence_number = 1
+
+    last_commit_ballot_num = 0
+    checksum = 0
 
     def ToggleServerOnline(self, request, context):
         self.online = request.toggle
@@ -94,287 +99,376 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
         print(datastore)
         return empty.Empty()
 
+    def SyncCheck(self, request, context):
+        if not self.online or self.byzantine:
+            # print(f"Ignoring RPC from {request.sender} because service is offline")
+            context.cancel()
+            return
+
+        for server, port in cluster_to_port.items():
+            if server == server_name:
+                continue
+            # print(f'Sending <sync, {self.last_commit_ballot_num}> to {server}')
+            with grpc.insecure_channel('localhost:' + str(port)) as channel:
+                stub = twopcbyz_pb2_grpc.TwopcbyzStub(channel)
+                try:
+                    update = stub.Sync(twopcbyz_pb2.SyncRequest(sender=server_name, last_commit_ballot_num=self.last_commit_ballot_num))
+                    print(f'I must be out of date because I received update: {update}')
+
+                    for entry in update.transactions:
+                        transaction = entry.transaction
+                        sender_data = collection.find_one({"_id": transaction.sender})
+                        receiver_data = collection.find_one({"_id": transaction.receiver})
+
+                        if not sender_data and not receiver_data:
+                            print("Sender and receiver ID not found in transaction")
+                            continue
+                        
+                        if sender_data and transaction.amount > sender_data["balance"]:
+                            print("Insufficient balance despite synchronizing servers")
+                            continue
+
+                        if sender_data:
+                            collection.update_one({"_id": transaction.sender}, {"$set": {"balance": sender_data["balance"] - transaction.amount}})
+                        if receiver_data:
+                            collection.update_one({"_id": transaction.receiver}, {"$set": {"balance": receiver_data["balance"] + transaction.amount}})
+
+                        datastore.append( ( (entry.ballot_num, entry.leader), entry.status, transaction))
+                    
+                    self.last_commit_ballot_num = update.last_commit_ballot_num
+
+                except grpc.RpcError as e:
+                    # print(f"RPC Error: {e.code()}, {e.details()}")
+                    pass
+        return empty.Empty()
+    
+    def Sync(self, request, context):
+        if not self.online:
+            # print(f"Ignoring RPC from {request.sender} because service is offline")
+            context.cancel()
+            return
+        
+        # print(f'Received <sync, {request.last_commit_ballot_num}> from {request.sender}')
+
+        if request.last_commit_ballot_num < self.last_commit_ballot_num:
+            print(f"Received sync request from out of date server {request.sender}, sending update...")
+            transactions = []
+            for entry in datastore:
+                if entry[0][0] <= request.last_commit_ballot_num:
+                    continue
+                transactions.append(twopcbyz_pb2.SyncTransaction(ballot_num=entry[0][0], leader=entry[0][1], status=entry[1], transaction=entry[2]))
+
+            return twopcbyz_pb2.UpdateReply(sender=server_name, last_commit_ballot_num=self.last_commit_ballot_num, transactions=transactions)
+
+        # print(f"Ignoring RPC from {request.sender} because last commit ballot num is less than or equal to request")
+        context.cancel()
+        return
+
     def SendClientRequest(self, request, context):
         if not self.online:
             # print(f"Ignoring RPC from {request.sender} because service is offline")
             context.cancel()
             return
         
-        print(request)
-        return twopcbyz_pb2.ServerMessage(message='OK')
+        context.cancel() # Immediately cancel the RPC so that the client doesn't wait on the response
 
-    #     # Section I. Pre-prepare
+        message = json.dumps( (request.client, request.timestamp, request.transaction), default=str)
+        if verify(message, request.signature, public_keys[request.client]):
 
-    #     message = json.dumps( (request.client, request.timestamp, request.transaction), default=str)
-    #     if verify(message, request.signature, public_keys[request.client]):
-    #         h = sha256()
-    #         h.update(message.encode())
-    #         message_digest = h.digest()
-    #         signature = json.dumps( (self.view_number, self.sequence_number, message_digest), default=str)
-    #         signature = sign(signature, private_key)
-    #         temp = pbft_pb2.PreprepareMessage(view_number=self.view_number,
-    #                                             sequence_number=self.sequence_number,
-    #                                             message_digest=message_digest,
-    #                                             signature=signature,
-    #                                             m=request,
-    #                                             server=server_name,
-    #                                         )
-    #         # WARN TODO: Doesn't specify leader should log its own pre-prepare, but might be necessary for linear PBFT
-    #         preprepare_log[(self.view_number, self.sequence_number)] = temp
-    #         status_log[self.sequence_number] = 'PP'
+            transaction = request.transaction
+            sender_data = collection.find_one({"_id": transaction.sender})
+            receiver_data = collection.find_one({"_id": transaction.receiver})
+            if (sender_data and lock_table[transaction.sender]) or (receiver_data and lock_table[transaction.receiver]):
+                print("Failed to acquire locks. Ignoring client request...")
+                return twopcbyz_pb2.ServerMessage(message="LOCK")
 
-    #         responses = []
-    #         for server, port in server_to_port.items():
-    #             if server == server_name:
-    #                 continue
-    #             with grpc.insecure_channel('localhost:' + str(port)) as channel:
-    #                 stub = pbft_pb2_grpc.PBFTStub(channel)
-    #                 try:
-    #                     # response is a prepare message
-    #                     responses.append(stub.SendPreprepare(temp))
-    #                     # print(f'Received from server: {response}')
-    #                 except grpc.RpcError as e:
-    #                     # print(f"RPC Error: {e.code()}, {e.details()}")
-    #                     pass
-
-    #         quorum = 0
-    #         for response in responses:
-    #             if (response.view_number, response.sequence_number) not in preprepare_log:
-    #                 print("No matching pre-prepare message while verifying prepare message")
-    #                 continue
-
-    #             preprepare = preprepare_log[(response.view_number, response.sequence_number)]
-    #             signature = json.dumps( (response.view_number, response.sequence_number, response.message_digest, response.server), default=str)
-    #             if (verify(signature, response.signature, public_keys[response.server]) and
-    #                 response.view_number == self.view_number and
-    #                 self.low < response.sequence_number < self.high and
-    #                 preprepare.view_number == response.view_number and
-    #                 preprepare.sequence_number == response.sequence_number and
-    #                 preprepare.message_digest == response.message_digest):
-
-    #                 prepare_log[(response.view_number, response.sequence_number)].append(response)
-    #                 quorum += 1
-    #             else:
-    #                 print("Invalid prepare message")
-
-    #         # If quorum is achieved, send out prepare messages
-    #         # Technically should send signatures as certificate, but verifying that is too much work
-    #         # Section II. Prepare
-    #         if quorum >= 4:
-    #             status_log[self.sequence_number] = 'P'
-    #             signature = json.dumps( (preprepare.view_number, preprepare.sequence_number, preprepare.message_digest, server_name), default=str)
-    #             signature = sign(signature, private_key)
-    #             temp = pbft_pb2.PrepareMessage(view_number=preprepare.view_number,
-    #                                             sequence_number=preprepare.sequence_number,
-    #                                             message_digest=preprepare.message_digest,
-    #                                             server=server_name,
-    #                                             signature=signature)
-                
-    #             responses = []
-    #             for server, port in server_to_port.items():
-    #                 if server == server_name:
-    #                     continue
-    #                 with grpc.insecure_channel('localhost:' + str(port)) as channel:
-    #                     stub = pbft_pb2_grpc.PBFTStub(channel)
-    #                     try:
-    #                         # response is a commit message
-    #                         responses.append(stub.SendPrepare(temp))
-    #                         # print(f'Received from server commit: {response}')
-    #                     except grpc.RpcError as e:
-    #                         # print(f"RPC Error: {e.code()}, {e.details()}")
-    #                         pass
-                
-    #             quorum = 0
-    #             for response in responses:
-    #                 if (response.view_number, response.sequence_number) not in preprepare_log:
-    #                     print("No matching pre-prepare message while verifying commit message")
-    #                     continue
-
-    #                 preprepare = preprepare_log[(response.view_number, response.sequence_number)]
-    #                 signature = json.dumps( (response.view_number, response.sequence_number, response.message_digest, response.server), default=str)
-    #                 if (verify(signature, response.signature, public_keys[response.server]) and
-    #                     response.view_number == self.view_number and
-    #                     self.low < response.sequence_number < self.high and
-    #                     preprepare.view_number == response.view_number and
-    #                     preprepare.sequence_number == response.sequence_number and
-    #                     preprepare.message_digest == response.message_digest):
-
-    #                     commit_log[(response.view_number, response.sequence_number)].append(response)
-    #                     quorum += 1
-    #                 else:
-    #                     print("Invalid commit message")
-
-    #             if quorum >= 4:
-    #                 status_log[self.sequence_number] = 'C'
-    #                 self.execute(response.view_number, response.sequence_number, preprepare.m)
-    #                 signature = json.dumps( (preprepare.view_number, preprepare.sequence_number, preprepare.message_digest, server_name), default=str)
-    #                 signature = sign(signature, private_key)
-    #                 temp = pbft_pb2.CommitMessage(view_number=preprepare.view_number,
-    #                                             sequence_number=preprepare.sequence_number,
-    #                                             message_digest=preprepare.message_digest,
-    #                                             server=server_name,
-    #                                             signature=signature)
-    #                 for server, port in server_to_port.items():
-    #                     if server == server_name:
-    #                         continue
-    #                     with grpc.insecure_channel('localhost:' + str(port)) as channel:
-    #                         stub = pbft_pb2_grpc.PBFTStub(channel)
-    #                         try:
-    #                             # response is empty
-    #                             response = stub.SendCommit(temp)
-    #                         except grpc.RpcError as e:
-    #                             # print(f"RPC Error: {e.code()}, {e.details()}")
-    #                             pass
-    #             else:
-    #                 print("Failed to reach quorum with commit messages")
-    #         else:
-    #             print("Failed to reach quorum with prepare messages")
-
-    #         self.sequence_number += 1
-    #         return pbft_pb2.ServerMessage(message='Ok')
-    #     else:
-    #         return pbft_pb2.ServerMessage(message='Failed to verify signature')
-    
-    # def SendPreprepare(self, request, context):
-    #     if not self.online:
-    #         # print(f"Ignoring RPC from {request.server} because service is offline")
-    #         context.cancel()
-    #         return
-        
-    #     signature = json.dumps( (request.view_number, request.sequence_number, request.message_digest), default=str)
-        
-    #     m = request.m
-    #     m_digest = json.dumps( (m.client, m.timestamp, m.transaction), default=str)
-    #     h = sha256()
-    #     h.update(m_digest.encode())
-    #     m_digest = h.digest()
-
-    #     if (verify(signature, request.signature, public_keys[request.server]) and 
-    #         m_digest == request.message_digest and
-    #         (request.view_number, request.sequence_number) not in preprepare_log and
-    #         self.low < request.sequence_number < self.high):
-
-    #         status_log[request.sequence_number] = 'PP'
-    #         if self.byzantine:
-    #             # print(f"Ignoring RPC from {request.server} because I am Byzantine and don't send prepare messages")
-    #             context.cancel()
-    #             return
-    #         preprepare_log[(request.view_number, request.sequence_number)] = request
-
-    #         signature = json.dumps( (request.view_number, request.sequence_number, request.message_digest, server_name), default=str)
-    #         signature = sign(signature, private_key)
-    #         return pbft_pb2.PrepareMessage(view_number=request.view_number,
-    #                                             sequence_number=request.sequence_number,
-    #                                             message_digest=request.message_digest,
-    #                                             server=server_name,
-    #                                             signature=signature
-    #                                         )
-        
-    #     print("Denying pre-prepare message")
-    #     context.cancel()
-    #     return
-
-    # def SendPrepare(self, request, context):
-    #     if not self.online:
-    #         # print(f"Ignoring RPC from {request.server} because service is offline")
-    #         context.cancel()
-    #         return
-
-    #     # Section III. Commit
-
-    #     if (request.view_number, request.sequence_number) not in preprepare_log:
-    #         print("No matching pre-prepare message")
-    #         context.cancel()
-    #         return
-
-    #     preprepare = preprepare_log[(request.view_number, request.sequence_number)]
-    #     signature = json.dumps( (request.view_number, request.sequence_number, request.message_digest, request.server), default=str)
-    #     if (verify(signature, request.signature, public_keys[request.server]) and
-    #         request.view_number == self.view_number and
-    #         self.low < request.sequence_number < self.high and
-    #         preprepare.view_number == request.view_number and
-    #         preprepare.sequence_number == request.sequence_number and
-    #         preprepare.message_digest == request.message_digest):
-
-    #         status_log[request.sequence_number] = 'P'
-    #         prepare_log[(request.view_number, request.sequence_number)].append(request)
+            if transaction.amount > sender_data["balance"]:
+                print("Insufficient balance. Ignoring client request...")
+                return twopcbyz_pb2.ServerMessage(message="BALANCE")
             
-    #         signature = json.dumps( (preprepare.view_number, preprepare.sequence_number, preprepare.message_digest, server_name), default=str)
-    #         signature = sign(signature, private_key)
-    #         return pbft_pb2.CommitMessage(view_number=preprepare.view_number,
-    #                                         sequence_number=preprepare.sequence_number,
-    #                                         message_digest=preprepare.message_digest,
-    #                                         server=server_name,
-    #                                         signature=signature)
-        
-    #     print("Invalid prepare message")
-    #     context.cancel()
-    #     return
+            lock_table[transaction.sender] = True
+            lock_table[transaction.receiver] = True
+
+            sequence_number = self.sequence_number
+            self.sequence_number += 1
+
+            h = sha256()
+            h.update(message.encode())
+            message_digest = h.digest()
+            signature = json.dumps( (self.view_number, sequence_number, message_digest), default=str)
+            signature = sign(signature, private_key)
+            temp = twopcbyz_pb2.PreprepareMessage(view_number=self.view_number,
+                                                sequence_number=sequence_number,
+                                                message_digest=message_digest,
+                                                signature=signature,
+                                                m=request,
+                                                server=server_name,
+                                            )
+
+            preprepare_log[(self.view_number, sequence_number)] = temp
+            status_log[sequence_number] = 'PP'
+
+            responses = []
+            for server, port in cluster_to_port.items():
+                if server == server_name:
+                    continue
+                with grpc.insecure_channel('localhost:' + str(port)) as channel:
+                    stub = twopcbyz_pb2_grpc.TwopcbyzStub(channel)
+                    try:
+                        responses.append(stub.SendPreprepare(temp))
+                        # print(f'Received from server: {response}')
+                    except grpc.RpcError as e:
+                        # print(f"RPC Error: {e.code()}, {e.details()}")
+                        pass
+
+            quorum = 0
+            for response in responses:
+                if (response.view_number, response.sequence_number) not in preprepare_log:
+                    print("No matching pre-prepare message while verifying prepare message")
+                    continue
+
+                preprepare = preprepare_log[(response.view_number, response.sequence_number)]
+                signature = json.dumps( (response.view_number, response.sequence_number, response.message_digest, response.server), default=str)
+                if (verify(signature, response.signature, public_keys[response.server]) and
+                    response.view_number == self.view_number and
+                    preprepare.view_number == response.view_number and
+                    preprepare.sequence_number == response.sequence_number and
+                    preprepare.message_digest == response.message_digest):
+
+                    prepare_log[(response.view_number, response.sequence_number)].append(response)
+                    quorum += 1
+                else:
+                    print("Invalid prepare message")
+
+            # If quorum is achieved, send out prepare messages
+            # Technically should send signatures as certificate, but verifying that is too much work
+            if quorum >= 2:
+                status_log[sequence_number] = 'P'
+                signature = json.dumps( (preprepare.view_number, preprepare.sequence_number, preprepare.message_digest, server_name), default=str)
+                signature = sign(signature, private_key)
+                temp = twopcbyz_pb2.PrepareMessage(view_number=preprepare.view_number,
+                                                sequence_number=preprepare.sequence_number,
+                                                message_digest=preprepare.message_digest,
+                                                server=server_name,
+                                                signature=signature)
+                
+                responses = []
+                for server, port in cluster_to_port.items():
+                    if server == server_name:
+                        continue
+                    with grpc.insecure_channel('localhost:' + str(port)) as channel:
+                        stub = twopcbyz_pb2_grpc.TwopcbyzStub(channel)
+                        try:
+                            responses.append(stub.SendPrepare(temp))
+                            # print(f'Received from server commit: {response}')
+                        except grpc.RpcError as e:
+                            # print(f"RPC Error: {e.code()}, {e.details()}")
+                            pass
+                
+                quorum = 0
+                for response in responses:
+                    if (response.view_number, response.sequence_number) not in preprepare_log:
+                        print("No matching pre-prepare message while verifying commit message")
+                        continue
+
+                    preprepare = preprepare_log[(response.view_number, response.sequence_number)]
+                    signature = json.dumps( (response.view_number, response.sequence_number, response.message_digest, response.server), default=str)
+                    if (verify(signature, response.signature, public_keys[response.server]) and
+                        response.view_number == self.view_number and
+                        preprepare.view_number == response.view_number and
+                        preprepare.sequence_number == response.sequence_number and
+                        preprepare.message_digest == response.message_digest):
+
+                        commit_log[(response.view_number, response.sequence_number)].append(response)
+                        quorum += 1
+                    else:
+                        print("Invalid commit message")
+
+                if quorum >= 2:
+                    status_log[sequence_number] = 'C'
+                    self.execute(response.view_number, response.sequence_number, preprepare.m)
+                    signature = json.dumps( (preprepare.view_number, preprepare.sequence_number, preprepare.message_digest, server_name), default=str)
+                    signature = sign(signature, private_key)
+                    temp = twopcbyz_pb2.CommitMessage(view_number=preprepare.view_number,
+                                                sequence_number=preprepare.sequence_number,
+                                                message_digest=preprepare.message_digest,
+                                                server=server_name,
+                                                signature=signature)
+                    for server, port in cluster_to_port.items():
+                        if server == server_name:
+                            continue
+                        with grpc.insecure_channel('localhost:' + str(port)) as channel:
+                            stub = twopcbyz_pb2_grpc.TwopcbyzStub(channel)
+                            try:
+                                response = stub.SendCommit(temp)
+                            except grpc.RpcError as e:
+                                # print(f"RPC Error: {e.code()}, {e.details()}")
+                                pass
+                else:
+                    print("Failed to reach quorum with commit messages")
+            else:
+                print("Failed to reach quorum with prepare messages")
+
+            return twopcbyz_pb2.ServerMessage(message='OK')
+        else:
+            return twopcbyz_pb2.ServerMessage(message='Failed to verify signature')
     
-    # def SendCommit(self, request, context):
-    #     if not self.online:
-    #         # print(f"Ignoring RPC from {request.server} because service is offline")
-    #         context.cancel()
-    #         return
-
-    #     if (request.view_number, request.sequence_number) not in preprepare_log:
-    #         print("No matching pre-prepare message")
-    #         context.cancel()
-    #         return
+    def SendPreprepare(self, request, context):
+        if not self.online:
+            # print(f"Ignoring RPC from {request.server} because service is offline")
+            context.cancel()
+            return
         
-    #     preprepare = preprepare_log[(request.view_number, request.sequence_number)]
-    #     signature = json.dumps( (request.view_number, request.sequence_number, request.message_digest, request.server), default=str)
-    #     if (verify(signature, request.signature, public_keys[request.server]) and
-    #         request.view_number == self.view_number and
-    #         self.low < request.sequence_number < self.high and
-    #         preprepare.view_number == request.view_number and
-    #         preprepare.sequence_number == request.sequence_number and
-    #         preprepare.message_digest == request.message_digest):
-
-    #         status_log[request.sequence_number] = 'C'
-    #         commit_log[(request.view_number, request.sequence_number)].append(request)
-    #         self.execute(request.view_number, request.sequence_number, preprepare.m)
-    #         return empty.Empty()
+        signature = json.dumps( (request.view_number, request.sequence_number, request.message_digest), default=str)
         
-    #     print("Invalid commit message")
-    #     context.cancel()
-    #     return
+        m = request.m
+        m_digest = json.dumps( (m.client, m.timestamp, m.transaction), default=str)
+        h = sha256()
+        h.update(m_digest.encode())
+        m_digest = h.digest()
+ 
+        if (verify(signature, request.signature, public_keys[request.server]) and 
+            m_digest == request.message_digest):
+
+            if self.checksum != ((request.sequence_number * (request.sequence_number-1)) // 2):
+                print("Checksum failed")
+                context.cancel()
+                return
+            
+            self.checksum += request.sequence_number
+            status_log[request.sequence_number] = 'PP'
+            if self.byzantine:
+                print(f"Ignoring RPC from {request.server} because I am Byzantine and don't send prepare messages")
+                context.cancel()
+                return
+            preprepare_log[(request.view_number, request.sequence_number)] = request
+            lock_table[m.transaction.sender] = True
+            lock_table[m.transaction.receiver] = True
+
+            signature = json.dumps( (request.view_number, request.sequence_number, request.message_digest, server_name), default=str)
+            signature = sign(signature, private_key)
+            return twopcbyz_pb2.PrepareMessage(view_number=request.view_number,
+                                                sequence_number=request.sequence_number,
+                                                message_digest=request.message_digest,
+                                                server=server_name,
+                                                signature=signature
+                                            )
+        
+        print("Denying pre-prepare message")
+        context.cancel()
+        return
+
+    def SendPrepare(self, request, context):
+        if not self.online:
+            # print(f"Ignoring RPC from {request.server} because service is offline")
+            context.cancel()
+            return
+
+        if (request.view_number, request.sequence_number) not in preprepare_log:
+            print("No matching pre-prepare message")
+            context.cancel()
+            return
+
+        preprepare = preprepare_log[(request.view_number, request.sequence_number)]
+        signature = json.dumps( (request.view_number, request.sequence_number, request.message_digest, request.server), default=str)
+        if (verify(signature, request.signature, public_keys[request.server]) and
+            request.view_number == self.view_number and
+            preprepare.view_number == request.view_number and
+            preprepare.sequence_number == request.sequence_number and
+            preprepare.message_digest == request.message_digest):
+
+            status_log[request.sequence_number] = 'P'
+            prepare_log[(request.view_number, request.sequence_number)].append(request)
+            
+            signature = json.dumps( (preprepare.view_number, preprepare.sequence_number, preprepare.message_digest, server_name), default=str)
+            signature = sign(signature, private_key)
+            return twopcbyz_pb2.CommitMessage(view_number=preprepare.view_number,
+                                            sequence_number=preprepare.sequence_number,
+                                            message_digest=preprepare.message_digest,
+                                            server=server_name,
+                                            signature=signature)
+        
+        print("Invalid prepare message")
+        context.cancel()
+        return
     
-    # def execute(self, view_number, sequence_number, m):
-    #     # This function is called when a transaction is committed and needs to be executed
+    def SendCommit(self, request, context):
+        if not self.online:
+            # print(f"Ignoring RPC from {request.server} because service is offline")
+            context.cancel()
+            return
 
-    #     if sequence_number-1 in execute_log or sequence_number == 1:
-    #         transaction = m.transaction
+        if (request.view_number, request.sequence_number) not in preprepare_log:
+            print("No matching pre-prepare message")
+            context.cancel()
+            return
+        
+        preprepare = preprepare_log[(request.view_number, request.sequence_number)]
+        signature = json.dumps( (request.view_number, request.sequence_number, request.message_digest, request.server), default=str)
+        if (verify(signature, request.signature, public_keys[request.server]) and
+            request.view_number == self.view_number and
+            preprepare.view_number == request.view_number and
+            preprepare.sequence_number == request.sequence_number and
+            preprepare.message_digest == request.message_digest):
 
-    #         # If the balance is insufficient, mark the sequence number as executed, but don't actually change the balance
-    #         if balance[transaction.sender] >= transaction.amount:
-    #             balance[transaction.sender] -= transaction.amount
-    #             balance[transaction.receiver] += transaction.amount 
-    #         status_log[sequence_number] = 'E'
+            status_log[request.sequence_number] = 'C'
+            commit_log[(request.view_number, request.sequence_number)].append(request)
+            self.execute(request.view_number, request.sequence_number, preprepare.m)
+            return empty.Empty()
+        
+        print("Invalid commit message")
+        context.cancel()
+        return
+    
+    def execute(self, view_number, sequence_number, m):
+        # This function is called when a transaction is committed and needs to be executed
 
-    #         signature = json.dumps((view_number, m.timestamp, m.client, server_name, json.dumps(balance)), default=str)
-    #         signature = sign(signature, private_key)
-    #         temp = pbft_pb2.ClientReply(view_number=view_number,
-    #                                     timestamp=m.timestamp,
-    #                                     client=m.client,
-    #                                     server=server_name,
-    #                                     balance=balance,
-    #                                     signature=signature)
-    #         execute_log[sequence_number] = temp
-    #         with grpc.insecure_channel('localhost:' + str(client_to_port[m.client])) as channel:
-    #             stub = pbft_pb2_grpc.PBFTStub(channel)
-    #             try:
-    #                 stub.SendClientReply(temp)
-    #             except grpc.RpcError as e:
-    #                 # print(f"RPC Error: {e.code()}, {e.details()}")
-    #                 pass
+        # if sequence_number-1 in execute_log or sequence_number == 1:
+        transaction = m.transaction
 
-    #         if sequence_number+1 in execute_queue:
-    #             view_number, m = execute_queue[sequence_number+1]
-    #             del execute_queue[sequence_number+1]
-    #             self.execute(view_number, sequence_number+1, m)
-    #     else:
-    #         execute_queue[sequence_number] = (view_number, m)
+        sender_data = collection.find_one({"_id": transaction.sender})
+        receiver_data = collection.find_one({"_id": transaction.receiver})
+
+        collection.update_one({"_id": transaction.sender}, {"$set": {"balance": sender_data["balance"] - transaction.amount}})
+        lock_table[transaction.sender] = False
+
+        collection.update_one({"_id": transaction.receiver}, {"$set": {"balance": receiver_data["balance"] + transaction.amount}})
+        lock_table[transaction.receiver] = False
+
+        if server_name in c1:
+            x = 0
+        elif server_name in c2:
+            x = 1
+        else:
+            x = 2
+        datastore.append(( (sequence_number, f'S{(x*4)+view_number}'), '', transaction ))
+        self.last_commit_ballot_num = sequence_number
+        status_log[sequence_number] = 'E'
+
+            # CRITICAL TODO: Supposed to send client reply, but skip for now
+            # signature = json.dumps((view_number, m.timestamp, m.client, server_name, json.dumps(balance)), default=str)
+            # signature = sign(signature, private_key)
+            # temp = pbft_pb2.ClientReply(view_number=view_number,
+                                        # timestamp=m.timestamp,
+                                        # client=m.client,
+                                        # server=server_name,
+                                        # balance=balance,
+                                        # signature=signature)
+            # execute_log[sequence_number] = temp
+            # with grpc.insecure_channel('localhost:' + str(client_to_port[m.client])) as channel:
+                # stub = pbft_pb2_grpc.PBFTStub(channel)
+                # try:
+                    # stub.SendClientReply(temp)
+                # except grpc.RpcError as e:
+                    # print(f"RPC Error: {e.code()}, {e.details()}")
+                    # pass
+
+        #     if sequence_number+1 in execute_queue:
+        #         view_number, m = execute_queue[sequence_number+1]
+        #         del execute_queue[sequence_number+1]
+        #         self.execute(view_number, sequence_number+1, m)
+        # else:
+        #     execute_queue[sequence_number] = (view_number, m)
 
 def serve():
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=10))

@@ -37,13 +37,16 @@ service Twopcbyz {
     // Client tells server to undo transaction from WAL
     rpc Abort(AbortMessage) returns (google.protobuf.Empty) {}
 
-    // TODO: Change to PBFT RPCs
-    // Paxos RPCs
-    // rpc Prepare(PrepareMessage) returns (PromiseMessage) {}
+    // PBFT RPCs
+    // Leader sends pre-prepare message to replicas and receives prepare messages back
+    rpc SendPreprepare(PreprepareMessage) returns (PrepareMessage) {}
 
-    // rpc Accept(AcceptMessage) returns (AcceptedMessage) {}
+    // Leader reaches quorum from prepare messages and sends commit to backups
+    // Backups reply with commit message
+    rpc SendPrepare(PrepareMessage) returns (CommitMessage) {}
 
-    // rpc Decide(DecideMessage) returns (google.protobuf.Empty) {}
+    // Leader reaches quorum from commit messages and sends commit to backups
+    rpc SendCommit(CommitMessage) returns (google.protobuf.Empty) {}
   }
 
   message ToggleRequest {
@@ -106,37 +109,27 @@ service Twopcbyz {
     Transaction accept_val = 2;
   }
 
-//   message PrepareMessage {
-//     string sender = 1;
-//     int32 ballot_num = 2;
-//     int32 last_commit_ballot_num = 3;
-//   }
+  message PreprepareMessage {
+    int32 view_number = 1;
+    int32 sequence_number = 2;
+    bytes message_digest = 3;
+    bytes signature = 4;
+    ClientRequest m = 5;
+    string server = 6;
+  }
+  
+  message PrepareMessage {
+    int32 view_number = 1;
+    int32 sequence_number = 2;
+    bytes message_digest = 3;
+    string server = 4;
+    bytes signature = 5;
+  }
 
-//   message PromiseMessage {
-//     string sender = 1;
-//     int32 ballot_num = 2;
-
-//     // AcceptNum is <term number, leader number>
-//     int32 accept_num_term = 3;
-//     string accept_num_server = 4;
-
-//     // AcceptVal is list of accepted, but not decided transactions
-//     Transaction accept_val = 5;
-//   }
-
-//   message AcceptMessage {
-//     string sender = 1;
-//     int32 ballot_num = 2;
-//     Transaction accept_val = 3;
-//   }
-//   message AcceptedMessage {
-//     string sender = 1;
-//     int32 ballot_num = 2;
-//     Transaction accept_val = 3;
-//   }
-
-//   message DecideMessage {
-//     string sender = 1;
-//     int32 ballot_num = 2;
-//     Transaction accept_val = 3;
-//   }
+  message CommitMessage {
+    int32 view_number = 1;
+    int32 sequence_number = 2;
+    bytes message_digest = 3;
+    string server = 4;
+    bytes signature = 5;
+  }

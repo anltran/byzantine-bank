@@ -8,7 +8,7 @@ import subprocess
 import re
 import time
 
-# { set number : ( [live servers], [contact servers], [byzantine servers] [transactions] ) }
+# { set number : ( [live servers], [contact servers], [byzantine servers], [transactions] ) }
 test_cases = {}
 
 server_to_port = {'S1': 50051, 'S2': 50052, 'S3': 50053, 'S4': 50054, 'S5': 50055, 'S6': 50056, 'S7': 50057, 'S8': 50058, 'S9': 50059, 'S10': 50060, 'S11': 50061, 'S12': 50062}
@@ -18,7 +18,7 @@ c3_to_port = {'S9': 50059, 'S10': 50060, 'S11': 50061, 'S12': 50062}
 
 client_port = 50063
 
-# subprocess.run(['python', 'init_mongodb.py'])
+subprocess.run(['python', 'init_mongodb.py'])
 
 with open('Lab4_Testset_1.csv', 'r') as file:
     csvFile = csv.reader(file)
@@ -37,8 +37,8 @@ def launch_script(script_path, *args):
 
 for server, port in server_to_port.items():
     launch_script("server.py", str(port), server)
+    time.sleep(0.1)
 
-time.sleep(1)
 launch_script("client.py", str(client_port))
 
 current_set = 1
@@ -78,14 +78,14 @@ while True:
                 print(f"RPC Error: {e.code()}, {e.details()}")
                 # pass
 
-        # for server, port in server_to_port.items():
-        #     with grpc.insecure_channel('localhost:' + str(port)) as channel:
-        #         stub = twopc_pb2_grpc.TwopcStub(channel)
-        #         try:
-        #             stub.SyncCheck(empty.Empty())
-        #         except grpc.RpcError as e:
-        #             print(f"RPC Error: {e.code()}, {e.details()}")
-        #             # pass
+        for server, port in server_to_port.items():
+            with grpc.insecure_channel('localhost:' + str(port)) as channel:
+                stub = twopcbyz_pb2_grpc.TwopcbyzStub(channel)
+                try:
+                    stub.SyncCheck(empty.Empty())
+                except grpc.RpcError as e:
+                    # print(f"RPC Error: {e.code()}, {e.details()}")
+                    pass
 
         for transaction in transactions:
             print(f'Sending {transaction}')
