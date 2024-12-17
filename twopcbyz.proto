@@ -54,6 +54,9 @@ service Twopcbyz {
 
     // After running PBFT on commit, coordinator leader sends commit message to participant leader
     rpc Send2PCCommit(ClientRequest) returns (ServerMessage) {}
+
+    // Tell server to append abort to datastore, use WAL to undo, and release locks
+    rpc Abort(AbortMessage) returns (google.protobuf.Empty) {}
   }
 
   message ToggleRequest {
@@ -111,10 +114,9 @@ service Twopcbyz {
 //     Transaction accept_val = 3;
 //   }
 
-//   message AbortMessage {
-//     int32 ballot_num = 1;
-//     Transaction accept_val = 2;
-//   }
+message AbortMessage {
+    Transaction transaction = 1;
+  }
 
   message PreprepareMessage {
     int32 view_number = 1;

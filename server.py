@@ -190,6 +190,7 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
         
         print(f"Running cross-shard PBFT on ({transaction.sender}, {transaction.receiver}, {transaction.amount})")
         response = self.PBFT(request, 'P')
+        # If PBFT succeeds, send prepare to participant cluster, else simply ignore the request
         if response.message == 'OK':
             if transaction.receiver in c1_shard:
                 other_cluster = c1_to_port
@@ -204,7 +205,7 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
                 with grpc.insecure_channel('localhost:' + str(port)) as channel:
                     stub = twopcbyz_pb2_grpc.TwopcbyzStub(channel)
                     try:
-                        # WARN TODO: Techinically should send 2f+1 commit messages
+                        # CRITICAL TODO: Should send 2f+1 commit messages with prepare
                         response = stub.Send2PCPrepare(request)
                         if response.message == 'OK':
                             success_flag = True
@@ -216,9 +217,12 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
                         pass
             
             if abort_flag:
-                # CRITICAL TODO: Send abort to coordinator cluster
-                pass
+                # CRITICAL TODO: Should check for 2f+1 abort messages
+                print(f"Received abort from participant cluster for ({transaction.sender}, {transaction.receiver}, {transaction.amount}). Running PBFT on abort...")
+                return self.PBFT(request, 'A')
+
             elif success_flag:
+                # CRITICAL TODO: Should check for 2f+1 commit messages with prepared
                 print(f"Received prepared from participant cluster for ({transaction.sender}, {transaction.receiver}, {transaction.amount}). Running PBFT on commit...")
                 response = self.PBFT(request, 'C')
                 if response.message == 'OK':
@@ -232,8 +236,9 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
                                 # print(f"RPC Error: {e.code()}, {e.details()}")
                                 pass
                 else:
-                    # CRITICAL TODO: Handle abort
-                    pass
+                    print(f"Received abort from participant cluster for ({transaction.sender}, {transaction.receiver}, {transaction.amount}) while committing. Running PBFT on abort...")
+                    return self.PBFT(request, 'A')
+        
 
     def Send2PCPrepare(self, request, context):
         # WARN TODO: Should validate 2f+1 commit messages
@@ -241,7 +246,7 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
             print(f"Received cross-shard prepare for ({request.transaction.sender}, {request.transaction.receiver}, {request.transaction.amount}). Running PBFT...")
             response = self.PBFT(request, 'P')
             if response.message == 'ABORT':
-                print("Received ABORT. Running PBFT on abort...")
+                print(f"Received abort for ({request.transaction.sender}, {request.transaction.receiver}, {request.transaction.amount}). Running PBFT on abort...")
                 self.PBFT(request, 'A')
             return response
         return twopcbyz_pb2.ServerMessage(message="Not the leader of the cluster")
@@ -249,7 +254,11 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
     def Send2PCCommit(self, request, context):
         if server_name in ['S1', 'S5', 'S9']: # WARN TODO: Shouldn't be hardcoding this
             print(f"Received cross-shard commit for ({request.transaction.sender}, {request.transaction.receiver}, {request.transaction.amount}). Running PBFT...")
-            return self.PBFT(request, 'C')
+            response = self.PBFT(request, 'C')
+            if response.message == 'ABORT':
+                print(f"Received abort for ({request.transaction.sender}, {request.transaction.receiver}, {request.transaction.amount}) while committing. Running PBFT on abort...")
+                self.PBFT(request, 'A')
+            return response
         return twopcbyz_pb2.ServerMessage(message="Not the leader of the cluster")
         
     def PBFT(self, request, status):
@@ -260,11 +269,11 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
             transaction = request.transaction
             sender_data = collection.find_one({"_id": transaction.sender})
             receiver_data = collection.find_one({"_id": transaction.receiver})
-            if status != 'C' and ((sender_data and lock_table[transaction.sender]) or (receiver_data and lock_table[transaction.receiver])):
+            if status not in ['C', 'A'] and ((sender_data and lock_table[transaction.sender]) or (receiver_data and lock_table[transaction.receiver])):
                 print("Failed to acquire locks. Ignoring client request...")
                 return twopcbyz_pb2.ServerMessage(message="ABORT")
 
-            if status != 'C' and sender_data and transaction.amount > sender_data["balance"]:
+            if status not in ['C', 'A'] and sender_data and transaction.amount > sender_data["balance"]:
                 print("Insufficient balance. Ignoring client request...")
                 return twopcbyz_pb2.ServerMessage(message="ABORT")
             
@@ -395,8 +404,10 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
                                 pass
                 else:
                     print("Failed to reach quorum with commit messages")
+                    return twopcbyz_pb2.ServerMessage(message='ABORT')
             else:
                 print("Failed to reach quorum with prepare messages")
+                return twopcbyz_pb2.ServerMessage(message='ABORT')
 
             return twopcbyz_pb2.ServerMessage(message='OK')
         else:
@@ -436,7 +447,7 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
             sender_data = collection.find_one({"_id": transaction.sender})
             receiver_data = collection.find_one({"_id": transaction.receiver})
             # This block shouldn't run because if the locks were taken, the leader would've failed first
-            if request.status != 'C' and ((sender_data and lock_table[transaction.sender]) or (receiver_data and lock_table[transaction.receiver])):
+            if request.status not in ['C', 'A'] and ((sender_data and lock_table[transaction.sender]) or (receiver_data and lock_table[transaction.receiver])):
                 print("Failed to acquire locks. Ignoring client request...")
                 return twopcbyz_pb2.ServerMessage(message="ABORT")
             if sender_data:
@@ -545,6 +556,15 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
                         break
                     i -= 1
                 lock_table[transaction.sender] = False
+            if status == 'A':
+                i = sequence_number - 1
+                while i > 0 and wal:
+                    if i in wal and wal[i][0] == transaction.sender:
+                        client, old_value, new_value = wal[i]
+                        collection.update_one({"_id": client}, {"$set": {"balance": old_value}})
+                        break
+                    i -= 1
+                lock_table[transaction.sender] = False
 
         if receiver_data:
             if status == 'P':
@@ -556,6 +576,15 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
                 while i > 0 and wal:
                     if i in wal and wal[i][0] == transaction.receiver:
                         del wal[i]
+                        break
+                    i -= 1
+                lock_table[transaction.receiver] = False
+            if status == 'A':
+                i = sequence_number - 1
+                while i > 0 and wal:
+                    if i in wal and wal[i][0] == transaction.receiver:
+                        client, old_value, new_value = wal[i]
+                        collection.update_one({"_id": client}, {"$set": {"balance": old_value}})
                         break
                     i -= 1
                 lock_table[transaction.receiver] = False
