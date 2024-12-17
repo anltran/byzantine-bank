@@ -1,6 +1,6 @@
 # 2pcbyz-anltran
 
-This is the final submission for lab 4
+This is the final submission for lab 4.
 
 ## Setup
 
