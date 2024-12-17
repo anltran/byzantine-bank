@@ -199,14 +199,15 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
             else:
                 other_cluster = c3_to_port
 
+            commits = commit_log[(self.view_number, response.seq_num)]
+
             abort_flag = False
             success_flag = False
             for server, port in other_cluster.items():
                 with grpc.insecure_channel('localhost:' + str(port)) as channel:
                     stub = twopcbyz_pb2_grpc.TwopcbyzStub(channel)
                     try:
-                        # CRITICAL TODO: Should send 2f+1 commit messages with prepare
-                        response = stub.Send2PCPrepare(request)
+                        response = stub.Send2PCPrepare(twopcbyz_pb2.PCPrepare(request=request, commits=commits))
                         if response.message == 'OK':
                             success_flag = True
                         if response.message == 'ABORT':
@@ -217,12 +218,10 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
                         pass
             
             if abort_flag:
-                # CRITICAL TODO: Should check for 2f+1 abort messages
                 print(f"Received abort from participant cluster for ({transaction.sender}, {transaction.receiver}, {transaction.amount}). Running PBFT on abort...")
                 return self.PBFT(request, 'A')
 
-            elif success_flag:
-                # CRITICAL TODO: Should check for 2f+1 commit messages with prepared
+            if success_flag:
                 print(f"Received prepared from participant cluster for ({transaction.sender}, {transaction.receiver}, {transaction.amount}). Running PBFT on commit...")
                 response = self.PBFT(request, 'C')
                 if response.message == 'OK':
@@ -236,12 +235,41 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
                                 # print(f"RPC Error: {e.code()}, {e.details()}")
                                 pass
                 else:
-                    print(f"Received abort from participant cluster for ({transaction.sender}, {transaction.receiver}, {transaction.amount}) while committing. Running PBFT on abort...")
+                    print(f"Received abort for ({transaction.sender}, {transaction.receiver}, {transaction.amount}) while committing. Sending abort to participant cluster and running PBFT on abort...")
+                    for server, port in other_cluster.items():
+                        with grpc.insecure_channel('localhost:' + str(port)) as channel:
+                            stub = twopcbyz_pb2_grpc.TwopcbyzStub(channel)
+                            try:
+                                response = stub.Abort(request)
+                                # print(f'Received from server: {response}')
+                            except grpc.RpcError as e:
+                                # print(f"RPC Error: {e.code()}, {e.details()}")
+                                pass
                     return self.PBFT(request, 'A')
         
 
+    def Abort(self, request, context):
+        if server_name in ['S1', 'S5', 'S9']: # WARN TODO: Shouldn't be hardcoding this
+            print(f"Received abort for ({request.transaction.sender}, {request.transaction.receiver}, {request.transaction.amount}). Running PBFT...")
+            return self.PBFT(request, 'C')
+        return twopcbyz_pb2.ServerMessage(message="Not the leader of the cluster")
+
     def Send2PCPrepare(self, request, context):
-        # WARN TODO: Should validate 2f+1 commit messages
+        commits = request.commits
+        request = request.request
+
+        quorum = 0
+        for commit in commits:
+            signature = json.dumps( (commit.view_number, commit.sequence_number, commit.message_digest, commit.status, commit.server), default=str)
+            if (verify(signature, commit.signature, public_keys[commit.server])):
+                quorum += 1
+            else:
+                print("Invalid commit message")
+
+        if quorum < 2:
+            print("Insufficient valid commit messages")
+            return twopcbyz_pb2.ServerMessage(message="Insufficient valid commit messages")
+
         if server_name in ['S1', 'S5', 'S9']: # WARN TODO: Shouldn't be hardcoding this
             print(f"Received cross-shard prepare for ({request.transaction.sender}, {request.transaction.receiver}, {request.transaction.amount}). Running PBFT...")
             response = self.PBFT(request, 'P')
@@ -409,7 +437,7 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
                 print("Failed to reach quorum with prepare messages")
                 return twopcbyz_pb2.ServerMessage(message='ABORT')
 
-            return twopcbyz_pb2.ServerMessage(message='OK')
+            return twopcbyz_pb2.ServerMessage(message='OK', seq_num=sequence_number)
         else:
             return twopcbyz_pb2.ServerMessage(message='Failed to verify signature')
     
@@ -535,9 +563,6 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
         return
     
     def execute(self, view_number, sequence_number, m, status):
-        # This function is called when a transaction is committed and needs to be executed
-
-        # if sequence_number-1 in execute_log or sequence_number == 1:
         transaction = m.transaction
 
         sender_data = collection.find_one({"_id": transaction.sender})
@@ -598,31 +623,6 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
         datastore.append(( (sequence_number, f'S{(x*4)+view_number}'), status, transaction ))
         self.last_commit_ballot_num = sequence_number
         status_log[sequence_number] = 'E'
-
-            # CRITICAL TODO: Supposed to send client reply, but skip for now
-            # signature = json.dumps((view_number, m.timestamp, m.client, server_name, json.dumps(balance)), default=str)
-            # signature = sign(signature, private_key)
-            # temp = pbft_pb2.ClientReply(view_number=view_number,
-                                        # timestamp=m.timestamp,
-                                        # client=m.client,
-                                        # server=server_name,
-                                        # balance=balance,
-                                        # signature=signature)
-            # execute_log[sequence_number] = temp
-            # with grpc.insecure_channel('localhost:' + str(client_to_port[m.client])) as channel:
-                # stub = pbft_pb2_grpc.PBFTStub(channel)
-                # try:
-                    # stub.SendClientReply(temp)
-                # except grpc.RpcError as e:
-                    # print(f"RPC Error: {e.code()}, {e.details()}")
-                    # pass
-
-        #     if sequence_number+1 in execute_queue:
-        #         view_number, m = execute_queue[sequence_number+1]
-        #         del execute_queue[sequence_number+1]
-        #         self.execute(view_number, sequence_number+1, m)
-        # else:
-        #     execute_queue[sequence_number] = (view_number, m)
 
 def serve():
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=10))
