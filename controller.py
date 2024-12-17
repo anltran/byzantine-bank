@@ -20,7 +20,7 @@ client_port = 50063
 
 subprocess.run(['python', 'init_mongodb.py'])
 
-with open('Lab4_Testset_1.csv', 'r') as file:
+with open('Lab4_Testset_2.csv', 'r') as file:
     csvFile = csv.reader(file)
 
     current_set = 0

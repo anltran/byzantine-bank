@@ -18,6 +18,14 @@ c1 = set(['S1', 'S2', 'S3', 'S4'])
 c2 = set(['S5', 'S6', 'S7', 'S8'])
 c3 = set(['S9', 'S10', 'S11', 'S12'])
 
+c1_shard = set(list(range(1, 1001)))
+c2_shard = set(list(range(1001, 2001)))
+c3_shard = set(list(range(2001, 3001)))
+
+c1_to_port = {'S1': 50051, 'S2': 50052, 'S3': 50053, 'S4': 50054}
+c2_to_port = {'S5': 50055, 'S6': 50056, 'S7': 50057, 'S8': 50058}
+c3_to_port = {'S9': 50059, 'S10': 50060, 'S11': 50061, 'S12': 50062}
+
 if server_name in c1:
     cluster_to_port = {'S1': 50051, 'S2': 50052, 'S3': 50053, 'S4': 50054}
     lock_table = {i: False for i in range(1, 1001)}
@@ -179,9 +187,70 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
         if sender_data and receiver_data:
             print("Running intra-shard PBFT")
             return self.PBFT(request, 'I')
-        else:
-            print("Running cross-shard PBFT")
-            return self.PBFT(request, 'P')
+        
+        print(f"Running cross-shard PBFT on ({transaction.sender}, {transaction.receiver}, {transaction.amount})")
+        response = self.PBFT(request, 'P')
+        if response.message == 'OK':
+            if transaction.receiver in c1_shard:
+                other_cluster = c1_to_port
+            elif transaction.receiver in c2_shard:
+                other_cluster = c2_to_port
+            else:
+                other_cluster = c3_to_port
+
+            abort_flag = False
+            success_flag = False
+            for server, port in other_cluster.items():
+                with grpc.insecure_channel('localhost:' + str(port)) as channel:
+                    stub = twopcbyz_pb2_grpc.TwopcbyzStub(channel)
+                    try:
+                        # WARN TODO: Techinically should send 2f+1 commit messages
+                        response = stub.Send2PCPrepare(request)
+                        if response.message == 'OK':
+                            success_flag = True
+                        if response.message == 'ABORT':
+                            abort_flag = True
+                        # print(f'Received from server: {response}')
+                    except grpc.RpcError as e:
+                        # print(f"RPC Error: {e.code()}, {e.details()}")
+                        pass
+            
+            if abort_flag:
+                # CRITICAL TODO: Send abort to coordinator cluster
+                pass
+            elif success_flag:
+                print(f"Received prepared from participant cluster for ({transaction.sender}, {transaction.receiver}, {transaction.amount}). Running PBFT on commit...")
+                response = self.PBFT(request, 'C')
+                if response.message == 'OK':
+                    for server, port in other_cluster.items():
+                        with grpc.insecure_channel('localhost:' + str(port)) as channel:
+                            stub = twopcbyz_pb2_grpc.TwopcbyzStub(channel)
+                            try:
+                                response = stub.Send2PCCommit(request)
+                                # print(f'Received from server: {response}')
+                            except grpc.RpcError as e:
+                                # print(f"RPC Error: {e.code()}, {e.details()}")
+                                pass
+                else:
+                    # CRITICAL TODO: Handle abort
+                    pass
+
+    def Send2PCPrepare(self, request, context):
+        # WARN TODO: Should validate 2f+1 commit messages
+        if server_name in ['S1', 'S5', 'S9']: # WARN TODO: Shouldn't be hardcoding this
+            print(f"Received cross-shard prepare for ({request.transaction.sender}, {request.transaction.receiver}, {request.transaction.amount}). Running PBFT...")
+            response = self.PBFT(request, 'P')
+            if response.message == 'ABORT':
+                print("Received ABORT. Running PBFT on abort...")
+                self.PBFT(request, 'A')
+            return response
+        return twopcbyz_pb2.ServerMessage(message="Not the leader of the cluster")
+    
+    def Send2PCCommit(self, request, context):
+        if server_name in ['S1', 'S5', 'S9']: # WARN TODO: Shouldn't be hardcoding this
+            print(f"Received cross-shard commit for ({request.transaction.sender}, {request.transaction.receiver}, {request.transaction.amount}). Running PBFT...")
+            return self.PBFT(request, 'C')
+        return twopcbyz_pb2.ServerMessage(message="Not the leader of the cluster")
         
     def PBFT(self, request, status):
 
@@ -191,13 +260,13 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
             transaction = request.transaction
             sender_data = collection.find_one({"_id": transaction.sender})
             receiver_data = collection.find_one({"_id": transaction.receiver})
-            if (sender_data and lock_table[transaction.sender]) or (receiver_data and lock_table[transaction.receiver]):
+            if status != 'C' and ((sender_data and lock_table[transaction.sender]) or (receiver_data and lock_table[transaction.receiver])):
                 print("Failed to acquire locks. Ignoring client request...")
-                return twopcbyz_pb2.ServerMessage(message="LOCK")
+                return twopcbyz_pb2.ServerMessage(message="ABORT")
 
-            if sender_data and transaction.amount > sender_data["balance"]:
+            if status != 'C' and sender_data and transaction.amount > sender_data["balance"]:
                 print("Insufficient balance. Ignoring client request...")
-                return twopcbyz_pb2.ServerMessage(message="BALANCE")
+                return twopcbyz_pb2.ServerMessage(message="ABORT")
             
             if sender_data:
                 lock_table[transaction.sender] = True
@@ -367,9 +436,9 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
             sender_data = collection.find_one({"_id": transaction.sender})
             receiver_data = collection.find_one({"_id": transaction.receiver})
             # This block shouldn't run because if the locks were taken, the leader would've failed first
-            if (sender_data and lock_table[transaction.sender]) or (receiver_data and lock_table[transaction.receiver]):
+            if request.status != 'C' and ((sender_data and lock_table[transaction.sender]) or (receiver_data and lock_table[transaction.receiver])):
                 print("Failed to acquire locks. Ignoring client request...")
-                return twopcbyz_pb2.ServerMessage(message="LOCK")
+                return twopcbyz_pb2.ServerMessage(message="ABORT")
             if sender_data:
                 lock_table[transaction.sender] = True
             if receiver_data:
@@ -464,12 +533,32 @@ class TwopcbyzServicer(twopcbyz_pb2_grpc.TwopcbyzServicer):
         receiver_data = collection.find_one({"_id": transaction.receiver})
 
         if sender_data:
-            collection.update_one({"_id": transaction.sender}, {"$set": {"balance": sender_data["balance"] - transaction.amount}})
-            lock_table[transaction.sender] = False
+            if status == 'P':
+                wal[sequence_number] = (transaction.sender, sender_data["balance"], sender_data["balance"] - transaction.amount)
+            if status == 'I' or status == 'P':
+                collection.update_one({"_id": transaction.sender}, {"$set": {"balance": sender_data["balance"] - transaction.amount}})
+            if status == 'C':
+                i = sequence_number - 1
+                while i > 0 and wal:
+                    if i in wal and wal[i][0] == transaction.sender:
+                        del wal[i]
+                        break
+                    i -= 1
+                lock_table[transaction.sender] = False
 
         if receiver_data:
-            collection.update_one({"_id": transaction.receiver}, {"$set": {"balance": receiver_data["balance"] + transaction.amount}})
-            lock_table[transaction.receiver] = False
+            if status == 'P':
+                wal[sequence_number] = (transaction.receiver, receiver_data["balance"], receiver_data["balance"] + transaction.amount)
+            if status == 'I' or status == 'P':
+                collection.update_one({"_id": transaction.receiver}, {"$set": {"balance": receiver_data["balance"] + transaction.amount}})
+            if status == 'C':
+                i = sequence_number - 1
+                while i > 0 and wal:
+                    if i in wal and wal[i][0] == transaction.receiver:
+                        del wal[i]
+                        break
+                    i -= 1
+                lock_table[transaction.receiver] = False
 
         if server_name in c1:
             x = 0

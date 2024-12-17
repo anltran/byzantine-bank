@@ -47,6 +47,13 @@ service Twopcbyz {
 
     // Leader reaches quorum from commit messages and sends commit to backups
     rpc SendCommit(CommitMessage) returns (google.protobuf.Empty) {}
+
+    // 2PC RPCs
+    // After running PBFT on prepare, coordinator leader sends prepare message to participant leader
+    rpc Send2PCPrepare(ClientRequest) returns (ServerMessage) {}
+
+    // After running PBFT on commit, coordinator leader sends commit message to participant leader
+    rpc Send2PCCommit(ClientRequest) returns (ServerMessage) {}
   }
 
   message ToggleRequest {
